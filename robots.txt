@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://gjg-servicos-cacau-show.vercel.app/sitemap.xml
