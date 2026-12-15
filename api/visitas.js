@@ -7,11 +7,12 @@ let permanencias = 0;
 const tempoPorPagina = {};
 
 function resumo() {
-  const paginas = Object.entries(porPagina).map(([url, visitas]) => {
+  const urls = new Set([...Object.keys(porPagina), ...Object.keys(tempoPorPagina)]);
+  const paginas = [...urls].map((url) => {
     const tempo = tempoPorPagina[url];
     return {
       url,
-      visitas,
+      visitas: porPagina[url] || 0,
       tempoMedioSegundos: tempo && tempo.vezes ? Math.round(tempo.segundos / tempo.vezes) : 0,
     };
   });
