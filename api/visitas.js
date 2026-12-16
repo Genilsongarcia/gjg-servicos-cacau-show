@@ -1,11 +1,86 @@
 // Contador de visitas, tempo de permanência e origem das visitas do site local
-// (mesmo modelo do Portal). Conta em memória: reinicia quando a função "esfria".
-let total = 0;
-const porPagina = {};
-let tempoTotalSegundos = 0;
-let permanencias = 0;
-const tempoPorPagina = {};
-const origens = {};
+// (mesmo modelo do Portal). Os totais ficam salvos de forma permanente num
+// arquivo JSON privado do Vercel Blob (loja contador-genilson, conectada a
+// este projeto): não reiniciam quando a função "esfria" nem a cada publicação.
+// Só guarda números agregados: nenhuma pessoa é identificada.
+const { get, put } = require("@vercel/blob");
+
+const CAMINHO = "contador/gjg-servicos-cacau-show.json";
+
+function dadosVazios() {
+  return {
+    total: 0,
+    porPagina: {},
+    tempoTotalSegundos: 0,
+    permanencias: 0,
+    tempoPorPagina: {},
+    origens: {},
+    desde: new Date().toISOString(),
+  };
+}
+
+function numero(valor) {
+  const n = Number(valor);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+function normalizar(bruto) {
+  const dados = dadosVazios();
+  if (!bruto || typeof bruto !== "object") return dados;
+  dados.total = numero(bruto.total);
+  dados.tempoTotalSegundos = numero(bruto.tempoTotalSegundos);
+  dados.permanencias = numero(bruto.permanencias);
+  if (typeof bruto.desde === "string" && bruto.desde) dados.desde = bruto.desde;
+  if (bruto.porPagina && typeof bruto.porPagina === "object") {
+    for (const [url, visitas] of Object.entries(bruto.porPagina)) {
+      dados.porPagina[String(url).slice(0, 500)] = numero(visitas);
+    }
+  }
+  if (bruto.origens && typeof bruto.origens === "object") {
+    for (const [origem, visitas] of Object.entries(bruto.origens)) {
+      dados.origens[String(origem).slice(0, 60)] = numero(visitas);
+    }
+  }
+  if (bruto.tempoPorPagina && typeof bruto.tempoPorPagina === "object") {
+    for (const [url, tempo] of Object.entries(bruto.tempoPorPagina)) {
+      if (tempo && typeof tempo === "object") {
+        dados.tempoPorPagina[String(url).slice(0, 500)] = {
+          segundos: numero(tempo.segundos),
+          vezes: numero(tempo.vezes),
+        };
+      }
+    }
+  }
+  return dados;
+}
+
+// Última cópia conhecida nesta instância: só é usada se o Blob falhar,
+// para o contador visível nunca quebrar (e volta ao permanente na próxima).
+let copiaMemoria = null;
+
+async function lerDados() {
+  const resultado = await get(CAMINHO, { access: "private", useCache: false });
+  if (!resultado || resultado.statusCode !== 200 || !resultado.stream) {
+    return { dados: dadosVazios(), etag: null };
+  }
+  const texto = await new Response(resultado.stream).text();
+  return { dados: normalizar(JSON.parse(texto || "{}")), etag: resultado.blob.etag };
+}
+
+async function salvarDados(dados, etag) {
+  await put(CAMINHO, JSON.stringify(dados), {
+    access: "private",
+    addRandomSuffix: false,
+    allowOverwrite: true,
+    cacheControlMaxAge: 60,
+    contentType: "application/json",
+    ...(etag ? { ifMatch: etag } : {}),
+  });
+}
+
+function ehConflito(erro) {
+  return erro && (erro.name === "BlobPreconditionFailedError" || /precondition/i.test(String(erro.message || "")));
+}
 
 // Origem: WhatsApp, Facebook Página, Facebook grupo, Telegram, Instagram,
 // YouTube, Google, Direto ou Outro. Aceita ?origem=facebook-grupo (ou
@@ -36,61 +111,100 @@ function classificarOrigem(origemBruta, referrer) {
   return "Outro";
 }
 
-function resumo() {
-  const urls = new Set([...Object.keys(porPagina), ...Object.keys(tempoPorPagina)]);
+function chavePagina(dados, url) {
+  if (dados.porPagina[url] !== undefined || dados.tempoPorPagina[url] !== undefined) return url;
+  const conhecidas = new Set([...Object.keys(dados.porPagina), ...Object.keys(dados.tempoPorPagina)]);
+  return conhecidas.size >= 200 ? "/outras" : url;
+}
+
+function aplicar(dados, body) {
+  const urlBruta = String(body.url || "/").slice(0, 500);
+  const url = chavePagina(dados, urlBruta.startsWith("/") ? urlBruta : "/");
+  if (body.tipo === "permanencia") {
+    const segundos = Math.min(3600, Math.max(0, Math.round(Number(body.segundos) || 0)));
+    if (segundos > 0) {
+      dados.tempoTotalSegundos += segundos;
+      dados.permanencias += 1;
+      const atual = dados.tempoPorPagina[url] || { segundos: 0, vezes: 0 };
+      atual.segundos += segundos;
+      atual.vezes += 1;
+      dados.tempoPorPagina[url] = atual;
+    }
+  } else {
+    dados.total += 1;
+    dados.porPagina[url] = (dados.porPagina[url] || 0) + 1;
+    if (body.origem !== "interno") {
+      const origem = classificarOrigem(body.origem, body.referrer);
+      dados.origens[origem] = (dados.origens[origem] || 0) + 1;
+    }
+  }
+  return dados;
+}
+
+function resumo(dados, permanente) {
+  const urls = new Set([...Object.keys(dados.porPagina), ...Object.keys(dados.tempoPorPagina)]);
   const paginas = [...urls].map((url) => {
-    const tempo = tempoPorPagina[url];
+    const tempo = dados.tempoPorPagina[url];
     return {
       url,
-      visitas: porPagina[url] || 0,
+      visitas: dados.porPagina[url] || 0,
       tempoMedioSegundos: tempo && tempo.vezes ? Math.round(tempo.segundos / tempo.vezes) : 0,
     };
   });
   const porPermanencia = paginas
     .filter((p) => p.tempoMedioSegundos > 0)
     .sort((a, b) => b.tempoMedioSegundos - a.tempoMedioSegundos);
-  const listaOrigens = Object.entries(origens)
+  const listaOrigens = Object.entries(dados.origens)
     .map(([origem, visitas]) => ({ origem, visitas }))
     .sort((a, b) => b.visitas - a.visitas);
   return {
-    total,
-    porPagina,
+    total: dados.total,
+    desde: dados.desde,
+    permanente: Boolean(permanente),
+    porPagina: dados.porPagina,
     paginas,
-    tempoTotalSegundos,
-    permanencias,
-    tempoMedioSegundos: permanencias ? Math.round(tempoTotalSegundos / permanencias) : 0,
+    tempoTotalSegundos: dados.tempoTotalSegundos,
+    permanencias: dados.permanencias,
+    tempoMedioSegundos: dados.permanencias ? Math.round(dados.tempoTotalSegundos / dados.permanencias) : 0,
     paginaMaiorPermanencia: porPermanencia[0] || null,
     origens: listaOrigens,
     origemPrincipal: listaOrigens[0] || null,
   };
 }
 
-module.exports = (req, res) => {
-  res.setHeader('Cache-Control', 'no-store');
-  if (req.method === 'POST') {
-    let body = req.body || {};
+module.exports = async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  let body = {};
+  if (req.method === "POST") {
+    body = req.body || {};
     if (typeof body === "string") {
       try { body = JSON.parse(body || "{}"); } catch (e) { body = {}; }
     }
-    const url = String(body.url || "/").slice(0, 500);
-    if (body.tipo === "permanencia") {
-      const segundos = Math.min(3600, Math.max(0, Math.round(Number(body.segundos) || 0)));
-      if (segundos > 0) {
-        tempoTotalSegundos += segundos;
-        permanencias += 1;
-        const atual = tempoPorPagina[url] || { segundos: 0, vezes: 0 };
-        atual.segundos += segundos;
-        atual.vezes += 1;
-        tempoPorPagina[url] = atual;
-      }
-    } else {
-      total += 1;
-      porPagina[url] = (porPagina[url] || 0) + 1;
-      if (body.origem !== "interno") {
-        const origem = classificarOrigem(body.origem, body.referrer);
-        origens[origem] = (origens[origem] || 0) + 1;
+    if (!body || typeof body !== "object") body = {};
+  }
+  try {
+    if (req.method !== "POST") {
+      const { dados } = await lerDados();
+      copiaMemoria = dados;
+      return res.status(200).json(resumo(dados, true));
+    }
+    // Lê, soma e grava com trava de versão (etag): se outra visita gravar
+    // no meio, tenta de novo com os números novos, sem perder nenhuma.
+    for (let tentativa = 0; tentativa < 5; tentativa += 1) {
+      const { dados, etag } = await lerDados();
+      aplicar(dados, body);
+      try {
+        await salvarDados(dados, etag);
+        copiaMemoria = dados;
+        return res.status(200).json(resumo(dados, true));
+      } catch (erro) {
+        if (!ehConflito(erro) || tentativa === 4) throw erro;
       }
     }
+  } catch (erro) {
+    const dados = copiaMemoria || dadosVazios();
+    if (req.method === "POST") aplicar(dados, body);
+    copiaMemoria = dados;
+    return res.status(200).json(resumo(dados, false));
   }
-  res.status(200).json(resumo());
 };
