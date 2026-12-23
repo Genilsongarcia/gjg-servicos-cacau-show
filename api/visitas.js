@@ -172,6 +172,103 @@ function resumo(dados, permanente) {
   };
 }
 
+
+
+// Gravação em lote no Vercel Blob: visitas, permanência e origem acumulam
+// em memória do processo e só são gravados a cada cerca de 10 eventos
+// acumulados ou 15 minutos desde o primeiro pendente, em vez de gravar a
+// cada visita. O formato salvo e os totais já gravados não mudam: ao gravar,
+// o lote é somado aos dados atuais do Blob (com trava de etag).
+const LOTE_VISITAS = 10;
+const INTERVALO_GRAVACAO_MS = 15 * 60 * 1000;
+let lotePendente = null;
+let loteQtd = 0;
+let loteDesde = 0;
+let loteGravando = null;
+
+function pendentes() {
+  if (!lotePendente) {
+    lotePendente = dadosVazios();
+    loteQtd = 0;
+  }
+  return lotePendente;
+}
+
+function clonarDados(dados) {
+  return normalizar(JSON.parse(JSON.stringify(dados)));
+}
+
+function somarDados(destino, delta) {
+  destino.total += delta.total;
+  destino.tempoTotalSegundos += delta.tempoTotalSegundos;
+  destino.permanencias += delta.permanencias;
+  for (const [url, visitas] of Object.entries(delta.porPagina)) {
+    destino.porPagina[url] = (destino.porPagina[url] || 0) + visitas;
+  }
+  for (const [origem, visitas] of Object.entries(delta.origens)) {
+    destino.origens[origem] = (destino.origens[origem] || 0) + visitas;
+  }
+  for (const [url, tempo] of Object.entries(delta.tempoPorPagina)) {
+    const atual = destino.tempoPorPagina[url] || { segundos: 0, vezes: 0 };
+    atual.segundos += tempo.segundos;
+    atual.vezes += tempo.vezes;
+    destino.tempoPorPagina[url] = atual;
+  }
+  return destino;
+}
+
+async function gravarPendentes() {
+  if (loteGravando) return loteGravando;
+  const qtd = loteQtd;
+  if (!qtd) return undefined;
+  const delta = pendentes();
+  lotePendente = dadosVazios();
+  loteQtd = 0;
+  loteDesde = 0;
+  let gravacao;
+  gravacao = (async () => {
+    try {
+      for (let tentativa = 0; tentativa < 5; tentativa += 1) {
+        const { dados, etag } = await lerDados();
+        somarDados(dados, delta);
+        try {
+          await salvarDados(dados, etag);
+          copiaMemoria = dados;
+          return;
+        } catch (erro) {
+          if (!ehConflito(erro) || tentativa === 4) throw erro;
+        }
+      }
+    } catch (erro) {
+      // Se o Blob falhar, o lote volta para a memória e tenta de novo no
+      // próximo evento, sem perder nem zerar os totais.
+      somarDados(pendentes(), delta);
+      loteQtd += qtd;
+      if (!loteDesde) loteDesde = Date.now();
+      throw erro;
+    } finally {
+      if (loteGravando === gravacao) loteGravando = null;
+    }
+  })();
+  loteGravando = gravacao;
+  return gravacao;
+}
+
+async function talvezGravarPendentes() {
+  if (!loteQtd) return;
+  const desde = loteDesde || Date.now();
+  if (loteQtd >= LOTE_VISITAS || Date.now() - desde >= INTERVALO_GRAVACAO_MS) {
+    await gravarPendentes();
+  }
+}
+
+function agendarGravacao() {
+  const temporizador = setTimeout(() => {
+    talvezGravarPendentes().catch(() => undefined);
+  }, INTERVALO_GRAVACAO_MS);
+  if (temporizador && typeof temporizador.unref === "function") temporizador.unref();
+}
+
 module.exports = async (req, res) => {
   res.setHeader("Cache-Control", "no-store");
   let body = {};
@@ -182,29 +279,44 @@ module.exports = async (req, res) => {
     }
     if (!body || typeof body !== "object") body = {};
   }
-  try {
-    if (req.method !== "POST") {
+  if (req.method !== "POST") {
+    try {
+      await talvezGravarPendentes();
+    } catch (erro) {
+      console.error("contador de visitas: gravacao em lote falhou, lote mantido em memoria", erro);
+    }
+    try {
       const { dados } = await lerDados();
       copiaMemoria = dados;
-      return res.status(200).json(resumo(dados, true));
+      const combinado = somarDados(clonarDados(dados), pendentes());
+      return res.status(200).json(resumo(combinado, true));
+    } catch (erro) {
+      const combinado = somarDados(clonarDados(copiaMemoria || dadosVazios()), pendentes());
+      return res.status(200).json(resumo(combinado, false));
     }
-    // Lê, soma e grava com trava de versão (etag): se outra visita gravar
-    // no meio, tenta de novo com os números novos, sem perder nenhuma.
-    for (let tentativa = 0; tentativa < 5; tentativa += 1) {
-      const { dados, etag } = await lerDados();
-      aplicar(dados, body);
-      try {
-        await salvarDados(dados, etag);
-        copiaMemoria = dados;
-        return res.status(200).json(resumo(dados, true));
-      } catch (erro) {
-        if (!ehConflito(erro) || tentativa === 4) throw erro;
-      }
-    }
-  } catch (erro) {
-    const dados = copiaMemoria || dadosVazios();
-    if (req.method === "POST") aplicar(dados, body);
-    copiaMemoria = dados;
-    return res.status(200).json(resumo(dados, false));
   }
+  let base = null;
+  let permanente = true;
+  try {
+    const { dados } = await lerDados();
+    base = dados;
+    copiaMemoria = dados;
+  } catch (erro) {
+    permanente = false;
+    base = copiaMemoria || null;
+  }
+  const delta = pendentes();
+  if (!loteQtd) {
+    loteDesde = Date.now();
+    agendarGravacao();
+  }
+  aplicar(delta, body);
+  loteQtd += 1;
+  const combinado = somarDados(clonarDados(base || dadosVazios()), delta);
+  try {
+    await talvezGravarPendentes();
+  } catch (erro) {
+    console.error("contador de visitas: gravacao em lote falhou, lote mantido em memoria", erro);
+  }
+  return res.status(200).json(resumo(combinado, permanente));
 };
