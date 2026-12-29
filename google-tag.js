@@ -26,3 +26,7 @@
     window.gtag("event", "generate_lead", { method: "Formulario" });
   });
 })();
+/* Microsoft Clarity */
+(function(c,l,a,r,i,t,y){c[a]=c[a]||function(){(c[a].q=c[a].q||[]).push(arguments)};t=l.createElement(r);t.async=1;t.src="https://www.clarity.ms/tag/"+i;y=l.getElementsByTagName(r)[0];y.parentNode.insertBefore(t,y);})(window,document,"clarity","script","100lwlcs1rs");
+/* Dados estruturados */
+(function(){var d={"@context":"https://schema.org","@type":"LocalBusiness","name":"GJG Servicos - Serralheria do Neguin e Cacau Show","url":"https://gjg-servicos-cacau-show.vercel.app/","address":{"@type":"PostalAddress","addressLocality":"Araruna","addressRegion":"PR","addressCountry":"BR"},"areaServed":"Araruna-PR"};var s=document.createElement("script");s.type="application/ld+json";s.textContent=JSON.stringify(d);document.head.appendChild(s);})();
