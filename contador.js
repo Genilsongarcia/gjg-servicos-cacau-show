@@ -77,3 +77,8 @@
       document.getElementById("contador-origem").textContent = "\uD83E\uDDED Origem: \u2014";
     });
 })();
+
+/* Tag do Google (GA4 + Google Ads) */
+(function(){var s=document.createElement("script");s.src="/google-tag.js";s.async=true;document.head.appendChild(s);})();
+
+
